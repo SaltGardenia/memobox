@@ -403,6 +403,53 @@ def test_validate_run_rejects_memobox_usage_in_baselines() -> None:
         validate_run(run)
 
 
+@pytest.mark.parametrize("reversed_rows", [False, True])
+@pytest.mark.parametrize(
+    ("misuses_by_task", "expected_total", "expected_status", "exit_code"),
+    [
+        ([0, 0, 0, 0, 0], 0, "PASS", 0),
+        ([1, 0, 0, 0, 0], 1, "FAIL", 1),
+        ([0, 0, 1, 0, 0], 1, "FAIL", 1),
+        ([1, 2, 0, 0, 0], 3, "FAIL", 1),
+        ([1, 0, 2, 0, 0], 3, "FAIL", 1),
+    ],
+)
+def test_stale_memory_misuse_count_in_cli_reports(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    misuses_by_task: list[int],
+    expected_total: int,
+    expected_status: str,
+    exit_code: int,
+    reversed_rows: bool,
+) -> None:
+    runs = load_runs(ROOT / "evals" / "example-results.jsonl")
+    c_runs = [run for run in runs if run["group"] == "C"]
+    for run, count in zip(c_runs, misuses_by_task, strict=True):
+        run["stale_memory_misuses"] = count
+    if reversed_rows:
+        runs = list(reversed(runs))
+
+    results = tmp_path / "results.jsonl"
+    results.write_text("".join(json.dumps(run) + "\n" for run in runs), encoding="utf-8")
+
+    assert main([str(results), "--json"]) == exit_code
+    report = json.loads(capsys.readouterr().out, parse_constant=pytest.fail)
+    assert set(report.keys()) == {"groups", "comparison", "checks", "passes"}
+    assert report["groups"]["C"]["stale_memory_misuses"] == expected_total
+    assert report["checks"]["zero_stale_memory_misuse"] is (expected_total == 0)
+    assert report["passes"] is (exit_code == 0)
+
+    assert main([str(results)]) == exit_code
+    text = capsys.readouterr().out
+    assert (
+        f"{expected_status} zero_stale_memory_misuse "
+        f"(group C stale_memory_misuses={expected_total})"
+        in text.splitlines()
+    )
+    assert f"OVERALL {expected_status}" in text.splitlines()
+
+
 @pytest.mark.parametrize(
     ("context_unit", "group_values", "expected_snippets", "reverse_order"),
     [
