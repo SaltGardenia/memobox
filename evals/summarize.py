@@ -6,6 +6,7 @@ import math
 import statistics
 import sys
 from collections import defaultdict
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -180,6 +181,11 @@ def median(rows: list[dict[str, Any]], key: str) -> float:
     return float(statistics.median(float(row[key]) for row in rows))
 
 
+def _median_seconds(rows: list[dict[str, Any]], key: str) -> Decimal:
+    # Keep decimal durations through averaging and subtraction at the 25% and 20% cutoffs.
+    return statistics.median(Decimal(str(row[key])) for row in rows)
+
+
 def load_task_ids(path: Path) -> set[str]:
     values = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(values, list):
@@ -234,38 +240,38 @@ def summarize(runs: list[dict[str, Any]], expected_task_ids: set[str]) -> dict[s
     if missing_groups:
         raise ValueError(f"missing groups: {', '.join(missing_groups)}")
 
+    evidence = {g: _median_seconds(by_group[g], "evidence_seconds") for g in GROUPS}
+    maintenance = {g: _median_seconds(by_group[g], "maintenance_seconds") for g in GROUPS}
     metrics: dict[str, dict[str, Any]] = {}
     for group in GROUPS:
         rows = by_group[group]
         metrics[group] = {
             "runs": len(rows),
             "mean_correctness": statistics.fmean(float(row["correctness"]) for row in rows),
-            "median_evidence_seconds": median(rows, "evidence_seconds"),
+            "median_evidence_seconds": float(evidence[group]),
             "median_investigation_commands": median(rows, "investigation_commands"),
             "median_context_units": median(rows, "context_units"),
             "stale_memory_misuses": sum(int(row["stale_memory_misuses"]) for row in rows),
-            "median_maintenance_seconds": median(rows, "maintenance_seconds"),
+            "median_maintenance_seconds": float(maintenance[group]),
             "opened_rate": sum(bool(row["opened_memory_ids"]) for row in rows) / len(rows),
             "reuse_rate": sum(bool(row["reused_memory_ids"]) for row in rows) / len(rows),
         }
 
-    best_time = min(metrics["A"]["median_evidence_seconds"], metrics["B"]["median_evidence_seconds"])
+    best_time = min(evidence["A"], evidence["B"])
     best_commands = min(
         metrics["A"]["median_investigation_commands"],
         metrics["B"]["median_investigation_commands"],
     )
     best_correctness = max(metrics["A"]["mean_correctness"], metrics["B"]["mean_correctness"])
     c_metrics = metrics["C"]
-    saved_seconds = max(0.0, best_time - c_metrics["median_evidence_seconds"])
-    time_reduction = (saved_seconds / best_time * 100) if best_time else 0.0
+    saved_seconds = max(Decimal(0), best_time - evidence["C"])
+    time_reduction = saved_seconds / best_time * 100 if best_time else Decimal(0)
     command_reduction = (
         (best_commands - c_metrics["median_investigation_commands"]) / best_commands * 100
         if best_commands
         else 0.0
     )
-    maintenance_ratio = (
-        c_metrics["median_maintenance_seconds"] / saved_seconds * 100 if saved_seconds else None
-    )
+    maintenance_ratio = maintenance["C"] / saved_seconds * 100 if saved_seconds else None
     checks = {
         "evidence_time_reduction_at_least_25pct": time_reduction >= 25,
         "investigation_command_reduction_at_least_30pct": command_reduction >= 30,
@@ -276,10 +282,12 @@ def summarize(runs: list[dict[str, Any]], expected_task_ids: set[str]) -> dict[s
     return {
         "groups": metrics,
         "comparison": {
-            "evidence_time_reduction_pct": time_reduction,
+            "evidence_time_reduction_pct": float(time_reduction),
             "investigation_command_reduction_pct": command_reduction,
             "correctness_delta": c_metrics["mean_correctness"] - best_correctness,
-            "maintenance_pct_of_saved_time": maintenance_ratio,
+            "maintenance_pct_of_saved_time": (
+                float(maintenance_ratio) if maintenance_ratio is not None else None
+            ),
         },
         "checks": checks,
         "passes": all(checks.values()),
@@ -304,18 +312,20 @@ def render_text(report: dict[str, Any], context_unit: str | None = None) -> str:
             f"reuse={item['reuse_rate']:.0%}"
         )
     comparison = report["comparison"]
+    # Report floats can round onto a cutoff from either side.
+    checks = report["checks"]
     ratio = comparison["maintenance_pct_of_saved_time"]
     if ratio is None:
         maintenance = "N/A"
     else:
         maintenance = f"{ratio:.1f}%"
         if maintenance == "20.0%":
-            relation = "<20%" if ratio < 20 else ">=20%"
+            relation = "<20%" if checks["maintenance_below_20pct_of_saved_time"] else ">=20%"
             maintenance = f"{ratio:.2f}% ({relation})"
     evidence_reduction = comparison["evidence_time_reduction_pct"]
     evidence = f"{evidence_reduction:.1f}%"
     if evidence == "25.0%":
-        relation = "<25%" if evidence_reduction < 25 else ">=25%"
+        relation = ">=25%" if checks["evidence_time_reduction_at_least_25pct"] else "<25%"
         evidence = f"{evidence_reduction:.2f}% ({relation})"
     command_reduction = comparison["investigation_command_reduction_pct"]
     command_direction = "more" if command_reduction < 0 else "fewer"
@@ -326,7 +336,7 @@ def render_text(report: dict[str, Any], context_unit: str | None = None) -> str:
         f"correctness_delta={comparison['correctness_delta']:+.2f}, "
         f"maintenance={maintenance} of saved time"
     )
-    for name, passed in report["checks"].items():
+    for name, passed in checks.items():
         detail = (
             f" (group C stale_memory_misuses={report['groups']['C']['stale_memory_misuses']})"
             if name == "zero_stale_memory_misuse"
