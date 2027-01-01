@@ -419,6 +419,21 @@ memobox --store .memobox promote <memory-id> \
 
 晋升前必须打开正文确认：结论已验证、离开当前 workspace 仍然成立、无需私有仓库背景也能理解，并且不含敏感数据。`promote` 会复制出新的全局 id，并用项目 store 的绝对路径保留可追溯来源；它不会自动同步两边后续变化。
 
+### `promote` 的字段结果
+
+下面以虚构记录 `memory-123` 为例。执行 `promote` 前，请先验证内容，并确认它适合在原工作区之外复用。命令会复制所选记录及其验证信息，不会自动完成这些检查。
+
+| 字段 | 提升后的结果 |
+| --- | --- |
+| `team`、`last_verified_at`、`valid_until` | 保留原值，用于团队归属、验证时间和复核期限 |
+| `project` | 写入目标项目，默认是 `global`，可用 `--target-project` 覆盖 |
+| `workspace` | 清空此字段。`source_refs` 仍保留来源信息 |
+| `id`、`status` | 生成新的 id，状态设为 `inbox` |
+| 原记录状态 | 只有显式添加 `--archive-source` 才归档，是否归档与新记录状态无关 |
+| `traces/<id>.jsonl` | 默认不复制，只有显式添加 `--with-raw` 才携带原始 trace |
+
+提升前还要检查记录和来源引用中是否含有敏感信息。原始 trace 可能包含命令、路径或外部事件，除非确有证据需要，否则不要复制。
+
 整理记忆：
 
 ```bash
