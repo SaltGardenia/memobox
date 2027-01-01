@@ -164,6 +164,93 @@ def test_dogfood_summary_rejects_unpaired_task_groups() -> None:
         summarize(runs, {"hard", "easy"})
 
 
+def _paired_a_b_c(
+    a: tuple[float, int, float],
+    b: tuple[float, int, float],
+    c: tuple[float, int, float],
+    *,
+    c_maintenance: float = 4.0,
+) -> list[dict[str, object]]:
+    """One task with the same shape in groups A, B and C."""
+
+    rows: list[dict[str, object]] = []
+    for group, (seconds, commands, correctness), maintenance in (
+        ("A", a, 0.0),
+        ("B", b, 0.0),
+        ("C", c, c_maintenance),
+    ):
+        rows.append(
+            {
+                "run_id": f"task-{group}-1",
+                "task_id": "task",
+                "group": group,
+                "correctness": correctness,
+                "evidence_seconds": seconds,
+                "investigation_commands": commands,
+                "context_units": 100,
+                "context_unit": "tokens",
+                "stale_memory_misuses": 0,
+                "maintenance_seconds": maintenance,
+                # a baseline group cannot use MemoBox ids
+                "opened_memory_ids": [] if group in ("A", "B") else ["mem-1"],
+                "reused_memory_ids": [],
+            }
+        )
+    return rows
+
+
+def test_each_metric_is_compared_with_its_own_best_baseline() -> None:
+    # A is fastest, B uses the fewest commands, B has the best correctness, so
+    # every comparison has to pick its own baseline instead of one group.
+    report = summarize(
+        _paired_a_b_c((100.0, 14, 0.80), (120.0, 10, 0.90), (75.0, 7, 0.90)),
+        {"task"},
+    )
+
+    comparison = report["comparison"]
+    assert comparison["evidence_time_reduction_pct"] == pytest.approx(25.0)
+    assert comparison["investigation_command_reduction_pct"] == pytest.approx(30.0)
+    assert comparison["correctness_delta"] == pytest.approx(0.0)
+    assert comparison["maintenance_pct_of_saved_time"] == pytest.approx(16.0)
+    assert report["checks"] == {
+        "evidence_time_reduction_at_least_25pct": True,
+        "investigation_command_reduction_at_least_30pct": True,
+        "correctness_no_regression": True,
+        "zero_stale_memory_misuse": True,
+        "maintenance_below_20pct_of_saved_time": True,
+    }
+    assert report["passes"] is True
+
+    # The best of A and B does not depend on which of the two came first.
+    swapped = summarize(
+        _paired_a_b_c((120.0, 10, 0.90), (100.0, 14, 0.80), (75.0, 7, 0.90)),
+        {"task"},
+    )
+    assert swapped["comparison"] == comparison
+    assert swapped["checks"] == report["checks"]
+    assert swapped["passes"] is True
+
+
+def test_a_single_failing_threshold_is_named_alone() -> None:
+    slower = summarize(
+        _paired_a_b_c((100.0, 14, 0.80), (120.0, 10, 0.90), (75.0, 8, 0.90)),
+        {"task"},
+    )
+    assert [name for name, passed in slower["checks"].items() if not passed] == [
+        "investigation_command_reduction_at_least_30pct"
+    ]
+    assert slower["passes"] is False
+
+    worse = summarize(
+        _paired_a_b_c((100.0, 14, 0.80), (120.0, 10, 0.90), (75.0, 7, 0.85)),
+        {"task"},
+    )
+    assert [name for name, passed in worse["checks"].items() if not passed] == [
+        "correctness_no_regression"
+    ]
+    assert worse["passes"] is False
+
+
 def test_append_run_records_opened_and_reused_ids(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks.json"
     tasks.write_text('[{"id":"real-task"}]', encoding="utf-8")
