@@ -804,3 +804,133 @@ def test_summarizer_cli_distinguishes_valid_and_valid_but_failing_reports(
     captured = capsys.readouterr()
     assert captured.err == ""
     assert (json.loads(captured.out)["passes"] is False) if as_json else ("OVERALL FAIL" in captured.out)
+
+
+def _group_c_run(**overrides: object) -> dict[str, object]:
+    """A valid group C run, so only the field each case names varies."""
+
+    run: dict[str, object] = {
+        "run_id": "memory-ids-C-1",
+        "task_id": "memory-ids",
+        "group": "C",
+        "correctness": 1.0,
+        "evidence_seconds": 1,
+        "investigation_commands": 1,
+        "context_units": 1,
+        "context_unit": "tokens",
+        "stale_memory_misuses": 0,
+        "maintenance_seconds": 0,
+        "opened_memory_ids": [],
+        "reused_memory_ids": [],
+    }
+    run.update(overrides)
+    return run
+
+
+@pytest.mark.parametrize(
+    ("overrides", "opened", "reused"),
+    [
+        ({}, [], []),
+        (
+            {"opened_memory_ids": ["mem-1", "mem-2"], "reused_memory_ids": ["mem-2"]},
+            ["mem-1", "mem-2"],
+            ["mem-2"],
+        ),
+        (
+            {
+                "used_memory_ids": ["mem-1"],
+                "opened_memory_ids": ["mem-1"],
+                "reused_memory_ids": ["mem-1"],
+            },
+            ["mem-1"],
+            ["mem-1"],
+        ),
+        (
+            {
+                "used_memory_ids": [],
+                "opened_memory_ids": ["mem-1"],
+                "reused_memory_ids": [],
+            },
+            ["mem-1"],
+            [],
+        ),
+    ],
+)
+def test_validate_run_accepts_distinct_memory_ids(
+    overrides: dict[str, object], opened: list[str], reused: list[str]
+) -> None:
+    normalized = validate_run(_group_c_run(**overrides))
+
+    assert normalized["opened_memory_ids"] == opened
+    assert normalized["reused_memory_ids"] == reused
+
+
+def test_validate_run_reads_legacy_used_ids_as_opened_and_reused() -> None:
+    run = _group_c_run(used_memory_ids=["mem-1", "mem-2"])
+    del run["opened_memory_ids"], run["reused_memory_ids"]
+
+    normalized = validate_run(run)
+
+    assert normalized["opened_memory_ids"] == ["mem-1", "mem-2"]
+    assert normalized["reused_memory_ids"] == ["mem-1", "mem-2"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "field", "message"),
+    [
+        ({"opened_memory_ids": "mem-1"}, "opened_memory_ids", "must be an array"),
+        ({"reused_memory_ids": "mem-1"}, "reused_memory_ids", "must be an array"),
+        (
+            {"used_memory_ids": "mem-1"},
+            "used_memory_ids",
+            "must be an array",
+        ),
+        (
+            {"opened_memory_ids": ["mem-1", "mem-1"]},
+            "opened_memory_ids",
+            "must not contain duplicates",
+        ),
+        (
+            {
+                "used_memory_ids": ["mem-1", "mem-1"],
+                "opened_memory_ids": ["mem-1"],
+                "reused_memory_ids": ["mem-1"],
+            },
+            "used_memory_ids",
+            "must not contain duplicates",
+        ),
+        (
+            {"opened_memory_ids": ["mem-1", "   "]},
+            "opened_memory_ids item",
+            "non-empty string",
+        ),
+        (
+            {"opened_memory_ids": ["mem-1"], "reused_memory_ids": ["  "]},
+            "reused_memory_ids item",
+            "non-empty string",
+        ),
+        (
+            {"opened_memory_ids": ["mem-1", 7]},
+            "opened_memory_ids item",
+            "non-empty string",
+        ),
+        (
+            {"used_memory_ids": ["   "], "opened_memory_ids": [], "reused_memory_ids": []},
+            "used_memory_ids item",
+            "non-empty string",
+        ),
+        (
+            {"used_memory_ids": [None], "opened_memory_ids": [], "reused_memory_ids": []},
+            "used_memory_ids item",
+            "non-empty string",
+        ),
+    ],
+)
+def test_validate_run_rejects_malformed_memory_ids(
+    overrides: dict[str, object], field: str, message: str
+) -> None:
+    with pytest.raises(ValueError) as error:
+        validate_run(_group_c_run(**overrides))
+
+    assert field in str(error.value)
+    assert message in str(error.value)
