@@ -892,6 +892,14 @@ def test_validate_run_reads_legacy_used_ids_as_opened_and_reused() -> None:
         ),
         (
             {
+                "opened_memory_ids": ["mem-1", "mem-2"],
+                "reused_memory_ids": ["mem-1", "mem-1"],
+            },
+            "reused_memory_ids",
+            "must not contain duplicates",
+        ),
+        (
+            {
                 "used_memory_ids": ["mem-1", "mem-1"],
                 "opened_memory_ids": ["mem-1"],
                 "reused_memory_ids": ["mem-1"],
@@ -912,6 +920,11 @@ def test_validate_run_reads_legacy_used_ids_as_opened_and_reused() -> None:
         (
             {"opened_memory_ids": ["mem-1", 7]},
             "opened_memory_ids item",
+            "non-empty string",
+        ),
+        (
+            {"opened_memory_ids": ["mem-1", "mem-2"], "reused_memory_ids": ["mem-1", 7]},
+            "reused_memory_ids item",
             "non-empty string",
         ),
         (
