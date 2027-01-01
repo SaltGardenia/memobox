@@ -171,6 +171,140 @@ def test_dogfood_summary_rejects_unpaired_task_groups() -> None:
         summarize(runs, {"hard", "easy"})
 
 
+def _paired_a_b_c(
+    a: tuple[float, int, float],
+    b: tuple[float, int, float],
+    c: tuple[float, int, float],
+    *,
+    c_maintenance: float = 4.0,
+) -> list[dict[str, object]]:
+    """One task with the same shape in groups A, B and C."""
+
+    rows: list[dict[str, object]] = []
+    for group, (seconds, commands, correctness), maintenance in (
+        ("A", a, 0.0),
+        ("B", b, 0.0),
+        ("C", c, c_maintenance),
+    ):
+        rows.append(
+            {
+                "run_id": f"task-{group}-1",
+                "task_id": "task",
+                "group": group,
+                "correctness": correctness,
+                "evidence_seconds": seconds,
+                "investigation_commands": commands,
+                "context_units": 100,
+                "context_unit": "tokens",
+                "stale_memory_misuses": 0,
+                "maintenance_seconds": maintenance,
+                # a baseline group cannot use MemoBox ids
+                "opened_memory_ids": [] if group in ("A", "B") else ["mem-1"],
+                "reused_memory_ids": [],
+            }
+        )
+    return rows
+
+
+@pytest.mark.parametrize(
+    ("baseline", "c_seconds", "expected_pct", "expected_text", "passes"),
+    [
+        (100.0, 75.04, 24.96, "24.96% (<25%)", False),
+        (100.0, 75.001, 24.999, "25.00% (<25%)", False),
+        (100.0, 75.0, 25.0, "25.00% (>=25%)", True),
+        (100.0, 74.96, 25.04, "25.04% (>=25%)", True),
+        (100.0, 80.0, 20.0, "20.0%", False),
+        (0.0, 5.0, 0.0, "0.0%", False),
+    ],
+)
+def test_evidence_time_cutoff_is_unambiguous_in_text_summary(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    baseline: float,
+    c_seconds: float,
+    expected_pct: float,
+    expected_text: str,
+    passes: bool,
+) -> None:
+    runs = _paired_a_b_c(
+        (baseline, 10, 1.0), (baseline + 20, 12, 1.0), (c_seconds, 6, 1.0),
+        c_maintenance=0.0,
+    )
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text('[{"id":"task"}]', encoding="utf-8")
+    results = tmp_path / "results.jsonl"
+    results.write_text("".join(json.dumps(run) + "\n" for run in runs), encoding="utf-8")
+
+    args = [str(results), "--tasks", str(tasks)]
+    exit_code = 0 if passes else 1
+    assert main([*args, "--json"]) == exit_code
+    report = json.loads(capsys.readouterr().out, parse_constant=pytest.fail)
+    assert report["groups"]["C"]["median_evidence_seconds"] == c_seconds
+    assert report["comparison"]["evidence_time_reduction_pct"] == pytest.approx(expected_pct)
+    check = "evidence_time_reduction_at_least_25pct"
+    assert report["checks"][check] is passes
+    assert report["passes"] is passes
+
+    assert main(args) == exit_code
+    output = capsys.readouterr().out
+    assert f"evidence={expected_text} faster," in output
+    status = "PASS" if passes else "FAIL"
+    assert f"{status} {check}" in output.splitlines()
+    assert f"OVERALL {status}" in output.splitlines()
+
+
+def test_each_metric_is_compared_with_its_own_best_baseline() -> None:
+    # A is fastest, B uses the fewest commands, B has the best correctness, so
+    # every comparison has to pick its own baseline instead of one group.
+    report = summarize(
+        _paired_a_b_c((100.0, 14, 0.80), (120.0, 10, 0.90), (75.0, 7, 0.90)),
+        {"task"},
+    )
+
+    comparison = report["comparison"]
+    assert comparison["evidence_time_reduction_pct"] == pytest.approx(25.0)
+    assert comparison["investigation_command_reduction_pct"] == pytest.approx(30.0)
+    assert comparison["correctness_delta"] == pytest.approx(0.0)
+    assert comparison["maintenance_pct_of_saved_time"] == pytest.approx(16.0)
+    assert report["checks"] == {
+        "evidence_time_reduction_at_least_25pct": True,
+        "investigation_command_reduction_at_least_30pct": True,
+        "correctness_no_regression": True,
+        "zero_stale_memory_misuse": True,
+        "maintenance_below_20pct_of_saved_time": True,
+    }
+    assert report["passes"] is True
+
+    # The best of A and B does not depend on which of the two came first.
+    swapped = summarize(
+        _paired_a_b_c((120.0, 10, 0.90), (100.0, 14, 0.80), (75.0, 7, 0.90)),
+        {"task"},
+    )
+    assert swapped["comparison"] == comparison
+    assert swapped["checks"] == report["checks"]
+    assert swapped["passes"] is True
+
+
+def test_a_single_failing_threshold_is_named_alone() -> None:
+    slower = summarize(
+        _paired_a_b_c((100.0, 14, 0.80), (120.0, 10, 0.90), (75.0, 8, 0.90)),
+        {"task"},
+    )
+    assert [name for name, passed in slower["checks"].items() if not passed] == [
+        "investigation_command_reduction_at_least_30pct"
+    ]
+    assert slower["passes"] is False
+
+    worse = summarize(
+        _paired_a_b_c((100.0, 14, 0.80), (120.0, 10, 0.90), (75.0, 7, 0.85)),
+        {"task"},
+    )
+    assert [name for name, passed in worse["checks"].items() if not passed] == [
+        "correctness_no_regression"
+    ]
+    assert worse["passes"] is False
+
+
 def test_append_run_records_opened_and_reused_ids(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks.json"
     tasks.write_text('[{"id":"real-task"}]', encoding="utf-8")
@@ -870,3 +1004,212 @@ def test_summarizer_cli_distinguishes_valid_and_valid_but_failing_reports(
     captured = capsys.readouterr()
     assert captured.err == ""
     assert (json.loads(captured.out)["passes"] is False) if as_json else ("OVERALL FAIL" in captured.out)
+
+
+def _group_c_run(**overrides: object) -> dict[str, object]:
+    """A valid group C run, so only the field each case names varies."""
+
+    run: dict[str, object] = {
+        "run_id": "memory-ids-C-1",
+        "task_id": "memory-ids",
+        "group": "C",
+        "correctness": 1.0,
+        "evidence_seconds": 1,
+        "investigation_commands": 1,
+        "context_units": 1,
+        "context_unit": "tokens",
+        "stale_memory_misuses": 0,
+        "maintenance_seconds": 0,
+        "opened_memory_ids": [],
+        "reused_memory_ids": [],
+    }
+    run.update(overrides)
+    return run
+
+
+@pytest.mark.parametrize(
+    ("overrides", "opened", "reused"),
+    [
+        ({}, [], []),
+        (
+            {"opened_memory_ids": ["mem-1", "mem-2"], "reused_memory_ids": ["mem-2"]},
+            ["mem-1", "mem-2"],
+            ["mem-2"],
+        ),
+        (
+            {
+                "used_memory_ids": ["mem-1"],
+                "opened_memory_ids": ["mem-1"],
+                "reused_memory_ids": ["mem-1"],
+            },
+            ["mem-1"],
+            ["mem-1"],
+        ),
+        (
+            {
+                "used_memory_ids": [],
+                "opened_memory_ids": ["mem-1"],
+                "reused_memory_ids": [],
+            },
+            ["mem-1"],
+            [],
+        ),
+    ],
+)
+def test_validate_run_accepts_distinct_memory_ids(
+    overrides: dict[str, object], opened: list[str], reused: list[str]
+) -> None:
+    normalized = validate_run(_group_c_run(**overrides))
+
+    assert normalized["opened_memory_ids"] == opened
+    assert normalized["reused_memory_ids"] == reused
+
+
+def test_validate_run_reads_legacy_used_ids_as_opened_and_reused() -> None:
+    run = _group_c_run(used_memory_ids=["mem-1", "mem-2"])
+    del run["opened_memory_ids"], run["reused_memory_ids"]
+
+    normalized = validate_run(run)
+
+    assert normalized["opened_memory_ids"] == ["mem-1", "mem-2"]
+    assert normalized["reused_memory_ids"] == ["mem-1", "mem-2"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "field", "message"),
+    [
+        ({"opened_memory_ids": "mem-1"}, "opened_memory_ids", "must be an array"),
+        ({"reused_memory_ids": "mem-1"}, "reused_memory_ids", "must be an array"),
+        (
+            {"used_memory_ids": "mem-1"},
+            "used_memory_ids",
+            "must be an array",
+        ),
+        (
+            {"opened_memory_ids": ["mem-1", "mem-1"]},
+            "opened_memory_ids",
+            "must not contain duplicates",
+        ),
+        (
+            {
+                "opened_memory_ids": ["mem-1", "mem-2"],
+                "reused_memory_ids": ["mem-1", "mem-1"],
+            },
+            "reused_memory_ids",
+            "must not contain duplicates",
+        ),
+        (
+            {
+                "used_memory_ids": ["mem-1", "mem-1"],
+                "opened_memory_ids": ["mem-1"],
+                "reused_memory_ids": ["mem-1"],
+            },
+            "used_memory_ids",
+            "must not contain duplicates",
+        ),
+        (
+            {"opened_memory_ids": ["mem-1", "   "]},
+            "opened_memory_ids item",
+            "non-empty string",
+        ),
+        (
+            {"opened_memory_ids": ["mem-1"], "reused_memory_ids": ["  "]},
+            "reused_memory_ids item",
+            "non-empty string",
+        ),
+        (
+            {"opened_memory_ids": ["mem-1", 7]},
+            "opened_memory_ids item",
+            "non-empty string",
+        ),
+        (
+            {"opened_memory_ids": ["mem-1", "mem-2"], "reused_memory_ids": ["mem-1", 7]},
+            "reused_memory_ids item",
+            "non-empty string",
+        ),
+        (
+            {"used_memory_ids": ["   "], "opened_memory_ids": [], "reused_memory_ids": []},
+            "used_memory_ids item",
+            "non-empty string",
+        ),
+        (
+            {"used_memory_ids": [None], "opened_memory_ids": [], "reused_memory_ids": []},
+            "used_memory_ids item",
+            "non-empty string",
+        ),
+    ],
+)
+def test_validate_run_rejects_malformed_memory_ids(
+    overrides: dict[str, object], field: str, message: str
+) -> None:
+    with pytest.raises(ValueError) as error:
+        validate_run(_group_c_run(**overrides))
+
+    assert field in str(error.value)
+    assert message in str(error.value)
+
+
+@pytest.mark.parametrize("group", ["A", "B"])
+@pytest.mark.parametrize(
+    ("field", "invalid", "message"),
+    [
+        ("maintenance_seconds", 0.5, "maintenance_seconds must be 0"),
+        ("stale_memory_misuses", 1, "stale_memory_misuses must be 0"),
+    ],
+)
+def test_validate_run_rejects_nonzero_baseline_maintenance_and_stale_misuses(
+    group: str, field: str, invalid: float, message: str
+) -> None:
+    zero_row = _synthetic_run(f"baseline-{group}", "task-1", group)
+    assert validate_run(zero_row)[field] == 0
+
+    invalid_row = _synthetic_run(f"baseline-{group}", "task-1", group, **{field: invalid})
+    with pytest.raises(ValueError) as error:
+        validate_run(invalid_row)
+    assert group in str(error.value)
+    assert field in str(error.value)
+    assert message in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("maintenance_seconds", 4.0), ("stale_memory_misuses", 1)],
+)
+def test_validate_run_accepts_nonzero_c_group_maintenance_and_stale_misuses(
+    field: str, value: float
+) -> None:
+    row = _synthetic_run("baseline-C", "task-1", "C", **{field: value})
+    assert validate_run(row)[field] == value
+
+
+@pytest.mark.parametrize("ending", ["", "\n", "\r\n"], ids=["no-lf", "lf", "crlf"])
+def test_append_run_preserves_prefix_and_adds_one_lf_terminated_record(
+    tmp_path: Path, ending: str
+) -> None:
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text('[{"id":"real-task"}]', encoding="utf-8")
+    first = _synthetic_run("append-first", "real-task", "C")
+    second = _synthetic_run("append-second", "real-task", "C", correctness=0.5)
+    encoded_first = (json.dumps(first, ensure_ascii=False, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
+    prefix = encoded_first[:-1] + ending.encode("utf-8")
+
+    results = tmp_path / "results.jsonl"
+    results.write_bytes(prefix)
+
+    append_run(results, tasks, second)
+
+    raw = results.read_bytes()
+    assert raw.startswith(prefix)
+    assert raw.endswith(b"\n")
+    assert not raw.endswith(b"\n\n")
+    assert raw.count(b"\n") == len(raw.splitlines())
+    lines = raw.decode("utf-8").splitlines()
+    assert len(lines) == 2
+    assert all(line.strip() for line in lines)
+    assert [json.loads(line)["run_id"] for line in lines] == [
+        "append-first",
+        "append-second",
+    ]
+    assert load_runs(results) == [first, second]
