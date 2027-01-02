@@ -1880,3 +1880,30 @@ def test_cli_counts_positions_in_records_not_physical_lines(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == f"error: all runs must use the same context_unit: {expected}\n"
+
+
+@pytest.mark.parametrize(
+    ("ids", "expected"),
+    [
+        (["alpha", "beta"], "alpha, beta"),
+        (["alpha, beta"], "'alpha, beta'"),
+        ([" padded ", "line\nbreak", "quote'"], repr(" padded ") + ", " + repr("line\nbreak") + ", " + repr("quote'")),
+    ],
+)
+def test_record_cli_disambiguates_historical_task_ids(tmp_path, capsys, ids, expected):
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text('[{"id":"kept"}]', encoding="utf-8")
+    results = tmp_path / "results.jsonl"
+    original = "".join(json.dumps(_synthetic_run(str(i), task, "B")) + "\n" for i, task in enumerate(ids)).encode()
+    results.write_bytes(original)
+    status = record_main([
+        str(results), "--tasks", str(tasks), "--run-id", "new", "--task-id", "kept",
+        "--group", "A", "--correctness", "1", "--evidence-seconds", "1",
+        "--investigation-commands", "1", "--context-units", "1", "--context-unit", "tokens",
+        "--stale-memory-misuses", "0", "--maintenance-seconds", "0",
+    ])
+    captured = capsys.readouterr()
+    assert status == 2
+    assert captured.out == ""
+    assert captured.err == f"error: existing results contain unknown task ids: {expected}\n"
+    assert results.read_bytes() == original
