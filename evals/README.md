@@ -48,6 +48,21 @@ history, and file-discovery tool calls made before the first correct evidence.
 character estimate otherwise. A reused id must also appear in opened ids. Groups
 A and B cannot record MemoBox ids, maintenance, or stale-memory misuse.
 
+### Recorder output modes and duplicate-run handling
+
+- **Default output (exit `0`):** prints one line naming the recorded run id and
+  destination path, for example
+  `recorded synthetic-run-1 -> work/dogfood-results.jsonl`.
+- **`--json` output (exit `0`):** prints the normalized recorded JSON object
+  on stdout instead of the text line.
+- **Validation or duplicate `run_id` error (exit `2`):** writes nothing to
+  stdout, prints a diagnostic on stderr (for example
+  `error: duplicate run_id: synthetic-run-1`), and leaves the existing results
+  file unchanged. Duplicate submissions are not appended again.
+
+Callers parsing `--json` output should check the exit status (`0`) before
+decoding stdout.
+
 ### Legacy v0.1 rows and memory-use rates
 
 Historical v0.1 result rows contain only `used_memory_ids`. They did not
@@ -78,6 +93,48 @@ example only (not a real dogfood result) — three group C runs:
 That group reports an opened rate of 2/3 and a reuse rate of 1/3. The
 legacy run contributes to both rates because of the mapping above, even
 though opening was not separately observed for it.
+
+## Use a custom task list
+
+Pass the same file to both commands with `--tasks` to leave `evals/tasks.json`
+unchanged. This example uses synthetic tasks and invented measurements in a
+fresh temporary directory. Keep these rows separate from real results.
+
+```bash
+demo=$(mktemp -d)
+cat > "$demo/tasks.json" <<'JSON'
+[
+  {
+    "id": "demo-port",
+    "prompt": "Which port does the demo use?",
+    "required_facts": ["The demo listens on port 8080."],
+    "evidence": ["demo/config.ini"]
+  },
+  {
+    "id": "demo-test",
+    "prompt": "How do you run the demo tests?",
+    "required_facts": ["Run make test."],
+    "evidence": ["demo/Makefile"]
+  }
+]
+JSON
+
+for task in demo-port demo-test; do
+  for group in A B C; do
+    python3 evals/record.py "$demo/runs.jsonl" --tasks "$demo/tasks.json" \
+      --run-id "$task-$group" --task-id "$task" --group "$group" \
+      --correctness 1 --evidence-seconds 10 --investigation-commands 2 \
+      --context-units 100 --context-unit tokens \
+      --stale-memory-misuses 0 --maintenance-seconds 0
+  done
+done
+python3 evals/summarize.py "$demo/runs.jsonl" --tasks "$demo/tasks.json"
+```
+
+The identical scores produce a valid report but miss the milestone (exit 1).
+Each listed task needs at least one run in each group and equal counts for A,
+B, and C. An unknown task ID, a missing task, or an incomplete set of paired
+runs causes a validation error (exit 2).
 
 ## Summarize
 
@@ -111,6 +168,41 @@ and B's 0.90 correctness (no regression). With 4 s of maintenance time, the
 maintenance ratio is `4 / (100 - 75) = 16%` (under 20%). Changing C from 7 to 8
 commands gives only a 20% command reduction against B's 10 commands, so the
 command check fails.
+
+When the best baseline uses zero commands, the percentage reduction is
+undefined. The report displays `0.0% fewer` as a fallback and the 30% check
+fails. Compare the raw median counts to distinguish an increase from no
+change, as in these synthetic examples:
+
+| Best A/B median commands | C median commands | Report | 30% check |
+| --- | --- | --- | --- |
+| 0 | 10 | `0.0% fewer` | Fail |
+| 10 | 10 | `0.0% fewer` | Fail |
+| 10 | 7 | `30.0% fewer` | Pass |
+
+Timing checks use decimal arithmetic before converting the reported percentages
+to ordinary JSON numbers. Rounding in JSON or the text report can therefore
+make a value look exactly like a cutoff even when the decision is on the other
+side. Near a cutoff, the text report includes the actual decision's relation
+to the threshold.
+
+For example, with synthetic timings (all other checks passing):
+
+- If the fastest baseline takes 0.5 s, C takes 0.19999999999999998 s and
+  maintenance takes 0.06 s, the ratio is just below 20%. The JSON field
+  `comparison.maintenance_pct_of_saved_time` is 20.0 and the text shows
+  `20.00% (<20%)`; the maintenance check passes. Exactly 20% instead fails,
+  with the text annotation `20.00% (>=20%)`.
+- If the best baseline takes 0.015000000000000001 s and C takes
+  0.011250000000000001 s, the evidence reduction is just below 25%. The JSON
+  field `comparison.evidence_time_reduction_pct` is 25.0 and the text shows
+  `25.00% (<25%)`; the evidence check fails.
+
+For automated decisions, use the booleans
+`checks.maintenance_below_20pct_of_saved_time` and
+`checks.evidence_time_reduction_at_least_25pct`, not a comparison of the
+reported percentages. The overall `passes` field and CLI exit status (0 for
+pass, 1 for failed checks) are authoritative for a valid report.
 
 When C saves no evidence time or takes longer, the maintenance percentage is
 undefined. The text report shows `N/A` and the JSON field

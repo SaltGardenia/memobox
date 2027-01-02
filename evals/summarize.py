@@ -6,6 +6,8 @@ import math
 import statistics
 import sys
 from collections import defaultdict
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +41,16 @@ def _require_non_empty_string(value: Any, field: str, location: str) -> None:
         raise ValueError(f"{location}: {field} must be a non-empty string")
 
 
+def _finite_float(value: int | float, field: str, location: str) -> float:
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{location}: {field} must be finite") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{location}: {field} must be finite")
+    return number
+
+
 def _require_number(
     value: Any,
     field: str,
@@ -49,9 +61,8 @@ def _require_number(
 ) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{location}: {field} must be a number")
-    if not math.isfinite(float(value)):
-        raise ValueError(f"{location}: {field} must be finite")
-    if float(value) < minimum or (maximum is not None and float(value) > maximum):
+    number = _finite_float(value, field, location)
+    if number < minimum or (maximum is not None and number > maximum):
         bounds = (
             f"between {minimum:g} and {maximum:g}"
             if maximum is not None
@@ -101,12 +112,12 @@ def validate_run(value: Any, *, location: str = "run") -> dict[str, Any]:
     )
     for field in ("evidence_seconds", "maintenance_seconds"):
         _require_number(normalized[field], field, location, minimum=0)
-    for field in (
-        "investigation_commands",
-        "context_units",
-        "stale_memory_misuses",
-    ):
+    for field in ("investigation_commands", "context_units"):
         _require_non_negative_integer(normalized[field], field, location)
+        _finite_float(normalized[field], field, location)
+    _require_non_negative_integer(
+        normalized["stale_memory_misuses"], "stale_memory_misuses", location
+    )
     if "notes" in normalized and not isinstance(normalized["notes"], str):
         raise ValueError(f"{location}: notes must be a string")
 
@@ -164,9 +175,16 @@ def validate_run(value: Any, *, location: str = "run") -> dict[str, Any]:
     return normalized
 
 
+def _read_input(path: Path, *, encoding: str) -> str:
+    try:
+        return path.read_text(encoding=encoding)
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
 def load_runs(path: Path) -> list[dict[str, Any]]:
     runs: list[dict[str, Any]] = []
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for line_number, line in enumerate(_read_input(path, encoding="utf-8").splitlines(), 1):
         if not line.strip():
             continue
         value = json.loads(line)
@@ -180,22 +198,33 @@ def median(rows: list[dict[str, Any]], key: str) -> float:
     return float(statistics.median(float(row[key]) for row in rows))
 
 
+def _median_seconds(rows: list[dict[str, Any]], key: str) -> Decimal:
+    # Keep decimal durations through averaging and subtraction at the 25% and 20% cutoffs.
+    return statistics.median(Decimal(str(row[key])) for row in rows)
+
+
 def load_task_ids(path: Path) -> set[str]:
-    values = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        values = json.loads(_read_input(path, encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise json.JSONDecodeError(f"{path}: {exc.msg}", exc.doc, exc.pos) from exc
     if not isinstance(values, list):
-        raise ValueError("tasks file must contain a JSON array")
-    task_ids: set[str] = set()
+        raise ValueError(f"{path}: tasks file must contain a JSON array")
+    if not values:
+        raise ValueError(f"{path}: tasks file contains an empty list")
+    positions: dict[str, int] = {}
     for index, value in enumerate(values, 1):
         if not isinstance(value, dict):
-            raise ValueError(f"task {index} must be a JSON object")
+            raise ValueError(f"{path}: task {index} must be a JSON object")
         task_id = value.get("id")
-        _require_non_empty_string(task_id, "id", f"task {index}")
-        if task_id in task_ids:
-            raise ValueError(f"duplicate task id: {task_id}")
-        task_ids.add(task_id)
-    if len(task_ids) != len(values):
-        raise ValueError("every task must have one unique non-empty id")
-    return task_ids
+        _require_non_empty_string(task_id, "id", f"{path}: task {index}")
+        if task_id in positions:
+            raise ValueError(
+                f"{path}: duplicate task id: {task_id} "
+                f"(positions {positions[task_id]} and {index})"
+            )
+        positions[task_id] = index
+    return set(positions)
 
 
 def summarize(runs: list[dict[str, Any]], expected_task_ids: set[str]) -> dict[str, Any]:
@@ -234,56 +263,73 @@ def summarize(runs: list[dict[str, Any]], expected_task_ids: set[str]) -> dict[s
     if missing_groups:
         raise ValueError(f"missing groups: {', '.join(missing_groups)}")
 
+    evidence = {g: _median_seconds(by_group[g], "evidence_seconds") for g in GROUPS}
+    maintenance = {g: _median_seconds(by_group[g], "maintenance_seconds") for g in GROUPS}
+    # Compare decimal scores exactly, converting to floats only for the report.
+    correctness = {
+        g: statistics.mean(Fraction(str(row["correctness"])) for row in by_group[g])
+        for g in GROUPS
+    }
     metrics: dict[str, dict[str, Any]] = {}
     for group in GROUPS:
         rows = by_group[group]
         metrics[group] = {
             "runs": len(rows),
-            "mean_correctness": statistics.fmean(float(row["correctness"]) for row in rows),
-            "median_evidence_seconds": median(rows, "evidence_seconds"),
+            "mean_correctness": float(correctness[group]),
+            "median_evidence_seconds": float(evidence[group]),
             "median_investigation_commands": median(rows, "investigation_commands"),
             "median_context_units": median(rows, "context_units"),
             "stale_memory_misuses": sum(int(row["stale_memory_misuses"]) for row in rows),
-            "median_maintenance_seconds": median(rows, "maintenance_seconds"),
+            "median_maintenance_seconds": float(maintenance[group]),
             "opened_rate": sum(bool(row["opened_memory_ids"]) for row in rows) / len(rows),
             "reuse_rate": sum(bool(row["reused_memory_ids"]) for row in rows) / len(rows),
         }
 
-    best_time = min(metrics["A"]["median_evidence_seconds"], metrics["B"]["median_evidence_seconds"])
+    best_time = min(evidence["A"], evidence["B"])
     best_commands = min(
         metrics["A"]["median_investigation_commands"],
         metrics["B"]["median_investigation_commands"],
     )
-    best_correctness = max(metrics["A"]["mean_correctness"], metrics["B"]["mean_correctness"])
+    correctness_delta = correctness["C"] - max(correctness["A"], correctness["B"])
     c_metrics = metrics["C"]
-    saved_seconds = max(0.0, best_time - c_metrics["median_evidence_seconds"])
-    time_reduction = (saved_seconds / best_time * 100) if best_time else 0.0
+    saved_seconds = max(Decimal(0), best_time - evidence["C"])
+    time_reduction = saved_seconds / best_time * 100 if best_time else Decimal(0)
     command_reduction = (
         (best_commands - c_metrics["median_investigation_commands"]) / best_commands * 100
         if best_commands
         else 0.0
     )
-    maintenance_ratio = (
-        c_metrics["median_maintenance_seconds"] / saved_seconds * 100 if saved_seconds else None
-    )
+    maintenance_ratio = maintenance["C"] / saved_seconds * 100 if saved_seconds else None
     checks = {
         "evidence_time_reduction_at_least_25pct": time_reduction >= 25,
         "investigation_command_reduction_at_least_30pct": command_reduction >= 30,
-        "correctness_no_regression": c_metrics["mean_correctness"] >= best_correctness,
+        "correctness_no_regression": correctness_delta >= 0,
         "zero_stale_memory_misuse": c_metrics["stale_memory_misuses"] == 0,
         "maintenance_below_20pct_of_saved_time": maintenance_ratio is not None and maintenance_ratio < 20,
     }
     return {
         "groups": metrics,
         "comparison": {
-            "evidence_time_reduction_pct": time_reduction,
+            "evidence_time_reduction_pct": float(time_reduction),
             "investigation_command_reduction_pct": command_reduction,
-            "correctness_delta": c_metrics["mean_correctness"] - best_correctness,
-            "maintenance_pct_of_saved_time": maintenance_ratio,
+            "correctness_delta": float(correctness_delta),
+            "maintenance_pct_of_saved_time": (
+                float(maintenance_ratio) if maintenance_ratio is not None else None
+            ),
         },
         "checks": checks,
         "passes": all(checks.values()),
     }
+
+
+def _format_usage_rate(rate: float) -> str:
+    rounded = f"{rate:.0%}"
+    if 0 < rate < 1:
+        if rounded == "0%":
+            return "<1%"
+        if rounded == "100%":
+            return ">99%"
+    return rounded
 
 
 def render_text(report: dict[str, Any], context_unit: str | None = None) -> str:
@@ -300,22 +346,24 @@ def render_text(report: dict[str, Any], context_unit: str | None = None) -> str:
             f"evidence={item['median_evidence_seconds']:.1f}s "
             f"commands={item['median_investigation_commands']:.1f} "
             f"{context_part}"
-            f"opened={item['opened_rate']:.0%} "
-            f"reuse={item['reuse_rate']:.0%}"
+            f"opened={_format_usage_rate(item['opened_rate'])} "
+            f"reuse={_format_usage_rate(item['reuse_rate'])}"
         )
     comparison = report["comparison"]
+    # Report floats can round onto a cutoff from either side.
+    checks = report["checks"]
     ratio = comparison["maintenance_pct_of_saved_time"]
     if ratio is None:
         maintenance = "N/A"
     else:
         maintenance = f"{ratio:.1f}%"
         if maintenance == "20.0%":
-            relation = "<20%" if ratio < 20 else ">=20%"
+            relation = "<20%" if checks["maintenance_below_20pct_of_saved_time"] else ">=20%"
             maintenance = f"{ratio:.2f}% ({relation})"
     evidence_reduction = comparison["evidence_time_reduction_pct"]
     evidence = f"{evidence_reduction:.1f}%"
     if evidence == "25.0%":
-        relation = "<25%" if evidence_reduction < 25 else ">=25%"
+        relation = ">=25%" if checks["evidence_time_reduction_at_least_25pct"] else "<25%"
         evidence = f"{evidence_reduction:.2f}% ({relation})"
     command_reduction = comparison["investigation_command_reduction_pct"]
     command_direction = "more" if command_reduction < 0 else "fewer"
@@ -332,7 +380,7 @@ def render_text(report: dict[str, Any], context_unit: str | None = None) -> str:
         f"correctness_delta={comparison['correctness_delta']:+.2f}, "
         f"maintenance={maintenance} of saved time"
     )
-    for name, passed in report["checks"].items():
+    for name, passed in checks.items():
         detail = (
             f" (group C stale_memory_misuses={report['groups']['C']['stale_memory_misuses']})"
             if name == "zero_stale_memory_misuse"
