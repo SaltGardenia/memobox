@@ -1907,3 +1907,45 @@ def test_record_cli_disambiguates_historical_task_ids(tmp_path, capsys, ids, exp
     assert captured.out == ""
     assert captured.err == f"error: existing results contain unknown task ids: {expected}\n"
     assert results.read_bytes() == original
+
+
+@pytest.mark.parametrize("cli", ["summarize", "record"])
+@pytest.mark.parametrize(
+    ("task_id", "expected"),
+    [
+        ("one", "one"),
+        (" padded ", repr(" padded ")),
+        ("alpha\nbeta", repr("alpha\nbeta")),
+        ("alpha\tbeta", repr("alpha\tbeta")),
+        ("alpha'beta", repr("alpha'beta")),
+        ('alpha"beta', repr('alpha"beta')),
+        ("alpha\\beta", repr("alpha\\beta")),
+    ],
+)
+def test_duplicate_task_id_diagnostics_disambiguate_special_ids(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], cli: str, task_id: str, expected: str
+) -> None:
+    tasks = tmp_path / "tasks.json"
+    other = "ONE" if task_id == "one" else "other"
+    tasks.write_text(
+        json.dumps([{"id": task_id}, {"id": other}, {"id": task_id}]),
+        encoding="utf-8",
+    )
+    results = tmp_path / "results.jsonl"
+    original = (json.dumps(_synthetic_run("r1", task_id, "A")) + "\n").encode("utf-8")
+    results.write_bytes(original)
+    if cli == "record":
+        status = record_main([
+            str(results), "--tasks", str(tasks), "--run-id", "new", "--task-id", task_id,
+            "--group", "A", "--correctness", "1", "--evidence-seconds", "1",
+            "--investigation-commands", "1", "--context-units", "1", "--context-unit", "tokens",
+            "--stale-memory-misuses", "0", "--maintenance-seconds", "0",
+        ])
+    else:
+        status = main([str(results), "--tasks", str(tasks)])
+
+    captured = capsys.readouterr()
+    assert status == 2
+    assert captured.out == ""
+    assert captured.err == f"error: {tasks}: duplicate task id: {expected} (positions 1 and 3)\n"
+    assert results.read_bytes() == original

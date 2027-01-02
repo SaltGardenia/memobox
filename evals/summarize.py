@@ -229,7 +229,7 @@ def load_task_ids(path: Path) -> set[str]:
         _require_non_empty_string(task_id, "id", f"{path}: task {index}")
         if task_id in positions:
             raise ValueError(
-                f"{path}: duplicate task id: {task_id} "
+                f"{path}: duplicate task id: {_format_task_ids({task_id})} "
                 f"(positions {positions[task_id]} and {index})"
             )
         positions[task_id] = index
