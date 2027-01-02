@@ -969,6 +969,106 @@ def test_summarize_names_both_lines_of_a_duplicate_run(
     assert str(error.value) == f"duplicate run_id: run {expected}"
 
 
+DUPLICATE_RUN_IDS = [
+    pytest.param("plain", "plain", id="plain"),
+    pytest.param(" padded ", "' padded '", id="spaces"),
+    pytest.param("a\nb", r"'a\nb'", id="newline"),
+    pytest.param("a\tb", r"'a\tb'", id="tab"),
+    pytest.param("a'b", '"a\'b"', id="quote"),
+    pytest.param("a,b", "'a,b'", id="comma"),
+    pytest.param("a\\b", r"'a\\b'", id="backslash"),
+]
+
+DUPLICATE_BASE = {
+    "task_id": "real-task",
+    "group": "C",
+    "correctness": 1.0,
+    "evidence_seconds": 1.0,
+    "investigation_commands": 1,
+    "context_units": 100,
+    "context_unit": "tokens",
+    "stale_memory_misuses": 0,
+    "maintenance_seconds": 0.0,
+    "opened_memory_ids": [],
+    "reused_memory_ids": [],
+}
+
+
+@pytest.mark.parametrize(("run_id", "display"), DUPLICATE_RUN_IDS)
+def test_recorder_quotes_a_duplicate_run_id_in_the_history(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], run_id: str, display: str
+) -> None:
+    results = _duplicate_history(
+        tmp_path,
+        [DUPLICATE_BASE | {"run_id": run_id}, DUPLICATE_BASE | {"run_id": run_id}],
+    )
+    raw = results.read_bytes()
+
+    status = record_main(
+        [
+            str(results), "--tasks", str(tmp_path / "tasks.json"), "--run-id", "new",
+            "--task-id", "real-task", "--group", "A", "--correctness", "1",
+            "--evidence-seconds", "1", "--investigation-commands", "1",
+            "--context-units", "1", "--context-unit", "tokens",
+            "--stale-memory-misuses", "0", "--maintenance-seconds", "0",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 2
+    assert captured.out == ""
+    assert captured.err == f"error: duplicate run_id: {display} (lines 1 and 2)\n"
+    assert results.read_bytes() == raw
+
+
+@pytest.mark.parametrize(("run_id", "display"), DUPLICATE_RUN_IDS)
+def test_recorder_quotes_a_proposed_duplicate_run_id(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], run_id: str, display: str
+) -> None:
+    results = _duplicate_history(
+        tmp_path,
+        [DUPLICATE_BASE | {"run_id": "other"}, DUPLICATE_BASE | {"run_id": run_id}],
+    )
+    raw = results.read_bytes()
+
+    status = record_main(
+        [
+            str(results), "--tasks", str(tmp_path / "tasks.json"), "--run-id", run_id,
+            "--task-id", "real-task", "--group", "A", "--correctness", "1",
+            "--evidence-seconds", "1", "--investigation-commands", "1",
+            "--context-units", "1", "--context-unit", "tokens",
+            "--stale-memory-misuses", "0", "--maintenance-seconds", "0",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 2
+    assert captured.out == ""
+    assert captured.err == f"error: duplicate run_id: {display} (line 2)\n"
+    assert results.read_bytes() == raw
+
+
+@pytest.mark.parametrize(("run_id", "display"), DUPLICATE_RUN_IDS)
+def test_summarizer_quotes_a_duplicate_run_id(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], run_id: str, display: str
+) -> None:
+    results = _duplicate_history(
+        tmp_path,
+        [
+            DUPLICATE_BASE | {"run_id": run_id, "group": "A"},
+            DUPLICATE_BASE | {"run_id": run_id, "group": "C"},
+        ],
+    )
+    raw = results.read_bytes()
+
+    assert main([str(results), "--tasks", str(tmp_path / "tasks.json")]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: duplicate run_id: {display} (lines 1 and 2)\n"
+    assert results.read_bytes() == raw
+
+
 @pytest.mark.parametrize("reverse_order", [False, True])
 def test_summarize_rejects_unbalanced_per_task_counts_with_balanced_totals(
     reverse_order: bool,
