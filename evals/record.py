@@ -96,11 +96,17 @@ def append_run(results: Path, tasks: Path, run: dict[str, Any]) -> dict[str, Any
                 "existing results contain unknown task ids: "
                 + _format_task_ids(unknown_existing_tasks)
             )
-        existing_units = {item["context_unit"] for item in existing}
+        # Each unit already in the history, with the physical line it first appears on.
+        existing_units: dict[str, int] = {}
+        for line, item in zip(existing_lines, existing):
+            existing_units.setdefault(item["context_unit"], line)
         if len(existing_units) > 1:
             raise ValueError(
                 "existing results contain mixed context units: "
-                + ", ".join(sorted(existing_units))
+                + ", ".join(
+                    f"{_quote_if_ambiguous(unit)} (line {line})"
+                    for unit, line in existing_units.items()
+                )
             )
         if existing_units and normalized["context_unit"] not in existing_units:
             raise ValueError(

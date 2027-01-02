@@ -518,6 +518,57 @@ def test_append_run_rejects_existing_file_with_mixed_context_units(
 
 
 @pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ([("tokens",), ("characters",)], "tokens (line 1), characters (line 2)"),
+        ([("characters",), ("tokens",)], "characters (line 1), tokens (line 2)"),
+        # A repeated unit is named once, with the line it first appears on.
+        ([("tokens",), ("tokens",), ("characters",)], "tokens (line 1), characters (line 3)"),
+        # Blank lines count as physical lines.
+        ([("tokens",), None, ("characters",)], "tokens (line 1), characters (line 3)"),
+        # One unit that happens to contain a comma is not two units.
+        ([("tokens, characters",), ("characters",)],
+         "'tokens, characters' (line 1), characters (line 2)"),
+        ([("two\nlines",), (" padded ",)],
+         r"'two\nlines' (line 1), ' padded ' (line 2)"),
+    ],
+)
+def test_recorder_names_the_line_of_each_conflicting_unit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], rows: list, expected: str
+) -> None:
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text('[{"id":"kept"}]', encoding="utf-8")
+    results = tmp_path / "results.jsonl"
+    pieces = []
+    for index, item in enumerate(rows, 1):
+        if item is None:
+            pieces.append("\n")
+        else:
+            row = _synthetic_run(f"existing-{index}", "kept", "A", context_unit=item[0])
+            pieces.append(json.dumps(row) + "\n")
+    original = "".join(pieces).encode("utf-8")
+    results.write_bytes(original)
+
+    status = record_main(
+        [
+            str(results), "--tasks", str(tasks), "--run-id", "new", "--task-id", "kept",
+            "--group", "A", "--correctness", "1", "--evidence-seconds", "1",
+            "--investigation-commands", "1", "--context-units", "1",
+            "--context-unit", "tokens", "--stale-memory-misuses", "0",
+            "--maintenance-seconds", "0",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 2
+    assert captured.out == ""
+    assert captured.err == (
+        "error: existing results contain mixed context units: " + expected + "\n"
+    )
+    assert results.read_bytes() == original
+
+
+@pytest.mark.parametrize(
     "existing_tasks",
     [
         ["removed-task"],
