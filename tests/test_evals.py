@@ -23,6 +23,38 @@ from evals.summarize import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (b'{"id": "one"}', "tasks file must contain a JSON array"),
+        (b'[{"id": "one"}, null]', "task 2 must be a JSON object"),
+        (b'[{"id": "one"}, {"name": "two"}]', "task 2: id must be a non-empty string"),
+        (b'[{"id": "one"}, {"id": "   "}]', "task 2: id must be a non-empty string"),
+        (b'[{"id": "one"}, {"id": "one"}]', "duplicate task id: one (positions 1 and 2)"),
+    ],
+)
+def test_load_task_ids_reports_the_broken_entry(
+    tmp_path: Path, payload: bytes, message: str
+) -> None:
+    tasks = tmp_path / "tasks.json"
+    tasks.write_bytes(payload)
+
+    with pytest.raises(ValueError) as error:
+        load_task_ids(tasks)
+
+    assert str(error.value) == f"{tasks}: {message}"
+
+
+def test_load_task_ids_returns_every_declared_id(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text(
+        '[{"id": "alpha"}, {"id": "beta", "note": "extra keys are ignored"}]',
+        encoding="utf-8",
+    )
+
+    assert load_task_ids(tasks) == {"alpha", "beta"}
+
+
 def test_example_dogfood_results_cover_paired_tasks_and_pass() -> None:
     report = summarize(
         load_runs(ROOT / "evals" / "example-results.jsonl"),
