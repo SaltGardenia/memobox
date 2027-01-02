@@ -236,17 +236,15 @@ def load_task_ids(path: Path) -> set[str]:
     return set(positions)
 
 
-def _format_task_ids(task_ids: set[str]) -> str:
-    def display(task_id: str) -> str:
-        if (
-            task_id != task_id.strip()
-            or not task_id.isprintable()
-            or any(char in task_id for char in ",\"'\\")
-        ):
-            return repr(task_id)
-        return task_id
+def _quote_if_ambiguous(text: str) -> str:
+    """Quote text that would otherwise read as several values, or as different text."""
+    if text != text.strip() or not text.isprintable() or any(char in text for char in ",\"'\\"):
+        return repr(text)
+    return text
 
-    return ", ".join(display(task_id) for task_id in sorted(task_ids))
+
+def _format_task_ids(task_ids: set[str]) -> str:
+    return ", ".join(_quote_if_ambiguous(task_id) for task_id in sorted(task_ids))
 
 
 def summarize(
@@ -269,7 +267,9 @@ def summarize(
         line = lines[index - 1] if lines is not None else index
         if run["run_id"] in run_ids:
             first = run_ids[run["run_id"]]
-            raise ValueError(f"duplicate run_id: {run['run_id']} (lines {first} and {line})")
+            raise ValueError(
+                f"duplicate run_id: {_quote_if_ambiguous(run['run_id'])} (lines {first} and {line})"
+            )
         run_ids[run["run_id"]] = line
         context_units.setdefault(str(run["context_unit"]), index)
         by_group[run["group"]].append(run)

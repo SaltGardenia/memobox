@@ -9,9 +9,21 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from evals.summarize import _format_task_ids, load_runs_with_lines, load_task_ids, validate_run
+    from evals.summarize import (
+        _format_task_ids,
+        _quote_if_ambiguous,
+        load_runs_with_lines,
+        load_task_ids,
+        validate_run,
+    )
 except ModuleNotFoundError:  # Support `python3 evals/record.py ...`.
-    from summarize import _format_task_ids, load_runs_with_lines, load_task_ids, validate_run
+    from summarize import (  # type: ignore[no-redef]
+        _format_task_ids,
+        _quote_if_ambiguous,
+        load_runs_with_lines,
+        load_task_ids,
+        validate_run,
+    )
 
 
 @contextlib.contextmanager
@@ -69,11 +81,15 @@ def append_run(results: Path, tasks: Path, run: dict[str, Any]) -> dict[str, Any
             run_id = item["run_id"]
             if run_id in existing_run_ids:
                 first = existing_run_ids[run_id]
-                raise ValueError(f"duplicate run_id: {run_id} (lines {first} and {line})")
+                raise ValueError(
+                    f"duplicate run_id: {_quote_if_ambiguous(run_id)} (lines {first} and {line})"
+                )
             existing_run_ids[run_id] = line
         if normalized["run_id"] in existing_run_ids:
             line = existing_run_ids[normalized["run_id"]]
-            raise ValueError(f"duplicate run_id: {normalized['run_id']} (line {line})")
+            raise ValueError(
+                f"duplicate run_id: {_quote_if_ambiguous(normalized['run_id'])} (line {line})"
+            )
         unknown_existing_tasks = {item["task_id"] for item in existing} - task_ids
         if unknown_existing_tasks:
             raise ValueError(
