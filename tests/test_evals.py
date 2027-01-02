@@ -1700,3 +1700,61 @@ def test_recorder_custom_task_encoding(tmp_path: Path, case: str, ok: bool) -> N
     else:
         assert status == 2
         assert results.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("units", "expected"),
+    [
+        (("tokens", "tokens", "chars"), "tokens at position 1, chars at position 3"),
+        (("chars", "chars", "tokens"), "chars at position 1, tokens at position 3"),
+    ],
+)
+def test_summarize_names_the_conflicting_context_units_and_positions(
+    units: tuple[str, str, str], expected: str
+) -> None:
+    runs = load_runs(ROOT / "evals" / "example-results.jsonl")
+    for run, unit in zip(runs, units, strict=False):
+        run["context_unit"] = unit
+
+    with pytest.raises(ValueError) as error:
+        summarize(runs, load_task_ids(ROOT / "evals" / "tasks.json"))
+
+    assert str(error.value) == f"all runs must use the same context_unit: {expected}"
+
+
+def test_summarize_accepts_one_context_unit() -> None:
+    report = summarize(
+        load_runs(ROOT / "evals" / "example-results.jsonl"),
+        load_task_ids(ROOT / "evals" / "tasks.json"),
+    )
+
+    assert report["passes"] is True
+
+
+@pytest.mark.parametrize(
+    ("units", "expected"),
+    [
+        (("tokens", "tokens", "chars"), "tokens at position 1, chars at position 3"),
+        (("chars", "chars", "tokens"), "chars at position 1, tokens at position 3"),
+    ],
+)
+def test_cli_counts_positions_in_records_not_physical_lines(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    units: tuple[str, str, str],
+    expected: str,
+) -> None:
+    runs = load_runs(ROOT / "evals" / "example-results.jsonl")
+    for run, unit in zip(runs, units, strict=False):
+        run["context_unit"] = unit
+    # A blank line and trailing spaces must not move the positions, which count records.
+    lines = [json.dumps(run) + "\n   \n" for run in runs]
+    results = tmp_path / "results.jsonl"
+    results.write_text("".join(lines), encoding="utf-8")
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text((ROOT / "evals" / "tasks.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+    assert main([str(results), "--tasks", str(tasks)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: all runs must use the same context_unit: {expected}\n"

@@ -246,13 +246,14 @@ def summarize(runs: list[dict[str, Any]], expected_task_ids: set[str]) -> dict[s
         lambda: defaultdict(list)
     )
     run_ids: set[str] = set()
-    context_units: set[str] = set()
+    # The first run of each unit, by its position among the valid records.
+    context_units: dict[str, int] = {}
     for index, raw_run in enumerate(runs, 1):
         run = validate_run(raw_run, location=f"run {index}")
         if run["run_id"] in run_ids:
             raise ValueError(f"duplicate run_id: {run['run_id']}")
         run_ids.add(run["run_id"])
-        context_units.add(str(run["context_unit"]))
+        context_units.setdefault(str(run["context_unit"]), index)
         by_group[run["group"]].append(run)
         by_task[run["task_id"]][run["group"]].append(run)
 
@@ -264,7 +265,11 @@ def summarize(runs: list[dict[str, Any]], expected_task_ids: set[str]) -> dict[s
     if missing_tasks:
         raise ValueError(f"missing task ids: {_format_task_ids(missing_tasks)}")
     if len(context_units) != 1:
-        raise ValueError("all runs must use the same context_unit")
+        units = ", ".join(
+            f"{unit} at position {position}"
+            for unit, position in context_units.items()
+        )
+        raise ValueError(f"all runs must use the same context_unit: {units}")
     for task_id, task_groups in sorted(by_task.items()):
         counts = {group: len(task_groups[group]) for group in GROUPS}
         if not all(counts.values()) or len(set(counts.values())) != 1:
