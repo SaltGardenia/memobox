@@ -9,9 +9,19 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from evals.summarize import load_runs_with_lines, load_task_ids, validate_run
+    from evals.summarize import (
+        _format_task_ids,
+        load_runs_with_lines,
+        load_task_ids,
+        validate_run,
+    )
 except ModuleNotFoundError:  # Support `python3 evals/record.py ...`.
-    from summarize import load_runs_with_lines, load_task_ids, validate_run
+    from summarize import (  # type: ignore[no-redef]
+        _format_task_ids,
+        load_runs_with_lines,
+        load_task_ids,
+        validate_run,
+    )
 
 
 @contextlib.contextmanager
@@ -74,11 +84,11 @@ def append_run(results: Path, tasks: Path, run: dict[str, Any]) -> dict[str, Any
         if normalized["run_id"] in existing_run_ids:
             line = existing_run_ids[normalized["run_id"]]
             raise ValueError(f"duplicate run_id: {normalized['run_id']} (line {line})")
-        unknown_existing_tasks = sorted({item["task_id"] for item in existing} - task_ids)
+        unknown_existing_tasks = {item["task_id"] for item in existing} - task_ids
         if unknown_existing_tasks:
             raise ValueError(
                 "existing results contain unknown task ids: "
-                + ", ".join(unknown_existing_tasks)
+                + _format_task_ids(unknown_existing_tasks)
             )
         existing_units = {item["context_unit"] for item in existing}
         if len(existing_units) > 1:

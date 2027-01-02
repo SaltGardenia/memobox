@@ -1094,6 +1094,52 @@ def test_task_id_diagnostics_cli(
 
 
 @pytest.mark.parametrize(
+    ("existing_ids", "display"),
+    [
+        (["alpha, beta"], "'alpha, beta'"),
+        (["beta", "alpha"], "alpha, beta"),
+        (["alpha", "Alpha"], "Alpha, alpha"),
+        ([" leading", "trailing "], "' leading', 'trailing '"),
+        (["two\nlines", "one\ttab"], r"'one\ttab', 'two\nlines'"),
+        (["'alpha, beta'"], '"\'alpha, beta\'"'),
+    ],
+)
+def test_recorder_task_id_diagnostics(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    existing_ids: list[str],
+    display: str,
+) -> None:
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text('[{"id":"known"}]', encoding="utf-8")
+    results = tmp_path / "results.jsonl"
+    rows = [
+        _synthetic_run(f"existing-{index}", task_id, "A")
+        for index, task_id in enumerate(existing_ids)
+    ]
+    original = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
+    results.write_bytes(original)
+
+    status = record_main(
+        [
+            str(results), "--tasks", str(tasks), "--run-id", "new", "--task-id", "known",
+            "--group", "A", "--correctness", "1", "--evidence-seconds", "1",
+            "--investigation-commands", "1", "--context-units", "1",
+            "--context-unit", "tokens", "--stale-memory-misuses", "0",
+            "--maintenance-seconds", "0",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 2
+    assert captured.out == ""
+    assert captured.err == (
+        "error: existing results contain unknown task ids: " + display + "\n"
+    )
+    assert results.read_bytes() == original
+
+
+@pytest.mark.parametrize(
     ("used", "expected"), [(0, "0%"), (1, "<1%"), (125, "50%"), (249, ">99%"), (250, "100%")]
 )
 def test_text_usage_rates_distinguish_endpoints(used: int, expected: str) -> None:
